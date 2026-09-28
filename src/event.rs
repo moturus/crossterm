@@ -224,7 +224,7 @@ pub fn set_line_end_reads(enabled: bool) {
     LINE_END_READS.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn line_end_reads() -> bool {
     LINE_END_READS.load(std::sync::atomic::Ordering::Relaxed)
 }

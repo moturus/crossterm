@@ -21,6 +21,7 @@ use crate::event::{
         EventSource,
         motor::{
             input::CrLfCoalescer,
+            line_end::{self, Fill, LineEndInput, Peek},
             probe::{Reply, SizeProbe},
         },
     },
@@ -63,6 +64,28 @@ pub(crate) struct MotorInternalEventSource {
     /// inter-byte inactivity timeout, not a deadline for the whole sequence.
     last_progress_at: Option<Instant>,
     waker: Waker,
+    /// [`crate::event::set_line_end_reads`], as it was when this source was
+    /// made, until it meets a runtime that cannot peek stdio.
+    line_end_reads: bool,
+}
+
+/// The input descriptor, as line-end reads use it.
+struct Input(moto_rt::RtFd);
+
+impl LineEndInput for Input {
+    fn peek(&mut self, buf: &mut [u8]) -> Peek {
+        match moto_rt::net::peek(self.0, buf) {
+            Ok(0) => Peek::Eof,
+            Ok(count) => Peek::Bytes(count),
+            Err(moto_rt::Error::NotReady) => Peek::NotReady,
+            Err(moto_rt::Error::BadHandle) => Peek::Unsupported,
+            Err(error) => Peek::Err(motor_error(error)),
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        moto_rt::fs::read(self.0, buf).map_err(motor_error)
+    }
 }
 
 impl MotorInternalEventSource {
@@ -107,6 +130,7 @@ impl MotorInternalEventSource {
             buffer: [0u8; READ_BUFFER_SIZE],
             last_progress_at: None,
             waker,
+            line_end_reads: crate::event::line_end_reads(),
         })
     }
 
@@ -132,18 +156,41 @@ impl MotorInternalEventSource {
         }
     }
 
-    /// Reads one burst of input and hands it to the parser.
+    /// Reads one burst of input, or with line-end reads the burst's first line,
+    /// and hands it to the parser.
     fn fill_parser(&mut self) -> io::Result<()> {
-        let read_count = moto_rt::fs::read(self.input_fd, &mut self.buffer).map_err(motor_error)?;
-        if read_count == 0 {
-            return Err(hangup_error());
-        }
+        let kept = if self.line_end_reads {
+            let mut input = Input(self.input_fd);
+            match line_end::fill(
+                &mut input,
+                &mut self.buffer,
+                &mut self.coalescer,
+                &mut self.parser,
+            )? {
+                Fill::Took(kept) => kept,
+                // Nothing is waiting after all: back to readiness and deadlines.
+                Fill::NotReady => return Ok(()),
+                Fill::Eof => return Err(hangup_error()),
+                // An older rt.vdso: read as before, from now on.
+                Fill::Unsupported => {
+                    self.line_end_reads = false;
+                    return self.fill_parser();
+                }
+            }
+        } else {
+            let read_count =
+                moto_rt::fs::read(self.input_fd, &mut self.buffer).map_err(motor_error)?;
+            if read_count == 0 {
+                return Err(hangup_error());
+            }
 
-        let kept = self.coalescer.retain(&mut self.buffer[..read_count]);
-        // Always "more to come": here a burst that ends mid-sequence says
-        // nothing about whether the rest is on its way, so the escape timer
-        // decides when a sequence has waited long enough instead.
-        self.parser.advance(&self.buffer[..kept], true);
+            let kept = self.coalescer.retain(&mut self.buffer[..read_count]);
+            // Always "more to come": here a burst that ends mid-sequence says
+            // nothing about whether the rest is on its way, so the escape timer
+            // decides when a sequence has waited long enough instead.
+            self.parser.advance(&self.buffer[..kept], true);
+            kept
+        };
 
         self.last_progress_at = if self.parser.is_mid_sequence() {
             // A read may contain just one byte on the serial console. As long
