@@ -3,6 +3,7 @@ use std::{io, time::Duration};
 use mio::{Events, Interest, Poll, Token, unix::SourceFd};
 use signal_hook_mio::v1_0::Signals;
 
+use super::bytes_available;
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{
@@ -30,14 +31,19 @@ pub(crate) struct UnixInternalEventSource {
     signals: Signals,
     #[cfg(feature = "event-stream")]
     waker: Waker,
+    /// [`crate::event::set_line_end_reads`], as it was when this source was made.
+    line_end_reads: bool,
 }
 
 impl UnixInternalEventSource {
     pub fn new() -> io::Result<Self> {
-        UnixInternalEventSource::from_file_descriptor(tty_fd()?)
+        UnixInternalEventSource::from_file_descriptor(tty_fd()?, crate::event::line_end_reads())
     }
 
-    pub(crate) fn from_file_descriptor(input_fd: FileDesc<'static>) -> io::Result<Self> {
+    pub(crate) fn from_file_descriptor(
+        input_fd: FileDesc<'static>,
+        line_end_reads: bool,
+    ) -> io::Result<Self> {
         let poll = Poll::new()?;
         let registry = poll.registry();
 
@@ -60,6 +66,7 @@ impl UnixInternalEventSource {
             signals,
             #[cfg(feature = "event-stream")]
             waker,
+            line_end_reads,
         })
     }
 }
@@ -73,6 +80,14 @@ impl EventSource for UnixInternalEventSource {
         let timeout = PollTimeout::new(timeout);
 
         loop {
+            // Readiness is edge-triggered: the input an earlier call left for the
+            // next key raises no new edge, so it is taken before waiting.
+            if self.line_end_reads {
+                if let Some(event) = read_key(&self.tty_fd, &mut self.parser, false)? {
+                    return Ok(Some(event));
+                }
+            }
+
             if let Err(e) = self.poll.poll(&mut self.events, timeout.leftover()) {
                 // Mio will throw an interrupted error in case of cursor position retrieval. We need to retry until it succeeds.
                 // Previous versions of Mio (< 0.7) would automatically retry the poll call if it was interrupted (if EINTR was returned).
@@ -89,8 +104,14 @@ impl EventSource for UnixInternalEventSource {
                 return Ok(None);
             }
 
-            for token in self.events.iter().map(|x| x.token()) {
-                match token {
+            for event in self.events.iter() {
+                match event.token() {
+                    TTY_TOKEN if self.line_end_reads => {
+                        let hangup = event.is_read_closed() || event.is_error();
+                        if let Some(event) = read_key(&self.tty_fd, &mut self.parser, hangup)? {
+                            return Ok(Some(event));
+                        }
+                    }
                     TTY_TOKEN => {
                         loop {
                             match self.tty_fd.read(&mut self.tty_buffer) {
@@ -154,5 +175,33 @@ impl EventSource for UnixInternalEventSource {
     #[cfg(feature = "event-stream")]
     fn waker(&self) -> Waker {
         self.waker.clone()
+    }
+}
+
+/// Reads one byte per `read(2)` until a key is complete, leaving the rest for
+/// whoever reads next. Reads only while FIONREAD reports input, or at a hangup,
+/// so it never blocks; FIONREAD also tells the parser whether more is coming.
+fn read_key(fd: &FileDesc, parser: &mut Parser, hangup: bool) -> io::Result<Option<InternalEvent>> {
+    if !hangup && bytes_available(fd)? == 0 {
+        return Ok(None);
+    }
+    let mut byte = [0u8];
+    loop {
+        match fd.read(&mut byte) {
+            Ok(1) => {
+                let more = bytes_available(fd)? > 0;
+                parser.advance(&byte, more);
+                if let Some(event) = parser.next() {
+                    return Ok(Some(event));
+                }
+                if !more {
+                    return Ok(None);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            // EINTR, the end of input or an error: read again, as the bulk
+            // loop in `try_read` does.
+            _ => {}
+        }
     }
 }

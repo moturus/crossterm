@@ -11,6 +11,7 @@ use crate::event::Event;
 use crate::event::timeout::PollTimeout;
 use filedescriptor::{POLLIN, poll, pollfd};
 
+use super::bytes_available;
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{internal::InternalEvent, source::EventSource, sys::parse::Parser};
@@ -46,6 +47,8 @@ pub(crate) struct UnixInternalEventSource {
     winch_signal_receiver: UnixStream,
     #[cfg(feature = "event-stream")]
     wake_pipe: WakePipe,
+    /// [`crate::event::set_line_end_reads`], as it was when this source was made.
+    line_end_reads: bool,
 }
 
 fn nonblocking_unix_pair() -> io::Result<(UnixStream, UnixStream)> {
@@ -57,10 +60,13 @@ fn nonblocking_unix_pair() -> io::Result<(UnixStream, UnixStream)> {
 
 impl UnixInternalEventSource {
     pub fn new() -> io::Result<Self> {
-        UnixInternalEventSource::from_file_descriptor(tty_fd()?)
+        UnixInternalEventSource::from_file_descriptor(tty_fd()?, crate::event::line_end_reads())
     }
 
-    pub(crate) fn from_file_descriptor(input_fd: FileDesc<'static>) -> io::Result<Self> {
+    pub(crate) fn from_file_descriptor(
+        input_fd: FileDesc<'static>,
+        line_end_reads: bool,
+    ) -> io::Result<Self> {
         Ok(UnixInternalEventSource {
             parser: Parser::default(),
             tty_buffer: [0u8; TTY_BUFFER_SIZE],
@@ -76,6 +82,7 @@ impl UnixInternalEventSource {
             },
             #[cfg(feature = "event-stream")]
             wake_pipe: WakePipe::new()?,
+            line_end_reads,
         })
     }
 }
@@ -143,7 +150,23 @@ impl EventSource for UnixInternalEventSource {
                 }
                 Ok(_) => (),
             };
-            if fds[0].revents & POLLIN != 0 {
+            if fds[0].revents & POLLIN != 0 && self.line_end_reads {
+                // One byte per read, up to a complete key: the rest stays for
+                // whoever reads next, and the level-triggered poll finds it.
+                loop {
+                    if read_complete(&self.tty, &mut self.tty_buffer[..1])? == 0 {
+                        break;
+                    }
+                    let more = bytes_available(&self.tty)? > 0;
+                    self.parser.advance(&self.tty_buffer[..1], more);
+                    if let Some(event) = self.parser.next() {
+                        return Ok(Some(event));
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+            } else if fds[0].revents & POLLIN != 0 {
                 loop {
                     let read_count = read_complete(&self.tty, &mut self.tty_buffer)?;
                     if read_count > 0 {

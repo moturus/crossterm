@@ -204,6 +204,31 @@ pub fn enable_ctrl_c_events() -> std::io::Result<()> {
     Ok(())
 }
 
+static LINE_END_READS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes event reads leave the input after a completed key, or after the end of
+/// a line, for whoever reads the terminal next.
+///
+/// A shell reads a command line and then runs a command that reads the same
+/// terminal: keys typed ahead of that command must still be there for it. With
+/// this on, a Unix event source reads one byte per `read(2)` and stops as soon
+/// as a key is complete. On Motor OS it reads through the first CR or LF, plus
+/// an LF already waiting right after a CR. Off by default; Windows keeps its
+/// existing behavior.
+///
+/// Set it once, before the first event read: the event source takes it when it
+/// is created, and input a parser already holds is not given back. It covers
+/// synchronous [`read`] and [`poll`] from one reader, not an `EventStream`.
+#[cfg_attr(docsrs, doc(cfg(feature = "events")))]
+pub fn set_line_end_reads(enabled: bool) {
+    LINE_END_READS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn line_end_reads() -> bool {
+    LINE_END_READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Reads a single [`Event`](enum.Event.html).
 ///
 /// This function blocks until an [`Event`](enum.Event.html) is available. Combine it with the
