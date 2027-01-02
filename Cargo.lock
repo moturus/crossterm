@@ -485,9 +485,9 @@ dependencies = [
 
 [[package]]
 name = "moto-rt"
-version = "0.17.10"
+version = "0.17.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "366bae14c126f977fccc76f8cf3ffa49e1ad3b317b1f107ddea0ee66e90cf477"
+checksum = "6b19d3203ac061098b11e61dc24f8b4dbb87100c75e377a0c72ac00a85005f4d"
 
 [[package]]
 name = "once_cell"
